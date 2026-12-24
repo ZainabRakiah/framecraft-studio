@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>Framecraft Studio</title>
+    <link rel="stylesheet" href="/style.css" />
+    <script type="module" src="/app.js"></script>
+  </head>
+  <body>
+    <aside>
+      <a href="/" class="brand"
+        ><b>F</b><span>Framecraft<small>CREATIVE STUDIO</small></span></a
+      ><button id="new">＋ New storyboard</button>
+      <h2>CONVERSATIONS</h2>
+      <nav id="history"></nav>
+      <p class="note">Private workspace · stored locally</p>
+    </aside>
+    <main>
+      <header>
+        <span id="title">New storyboard</span><b id="mode">Connecting</b>
+      </header>
+      <section id="chat" aria-label="Conversation"></section>
+      <div class="dock">
+        <p id="error" role="alert" hidden></p>
+        <form id="compose">
+          <div id="reference" hidden></div>
+          <textarea
+            id="prompt"
+            aria-label="Creative brief"
+            placeholder="Describe a new image, edit or video…"
+            maxlength="3000"
+            required
+          ></textarea>
+          <div class="tools">
+            <input
+              type="file"
+              id="file"
+              accept="image/png,image/jpeg,image/webp,image/gif,video/mp4,video/quicktime,video/webm"
+              hidden
+            /><button id="attach" type="button">＋ File</button
+            ><button id="link" type="button">↗ Media URL</button
+            ><button id="send" class="primary">Send ↑</button>
+          </div>
+          <label id="live" hidden
+            ><input type="checkbox" id="consent" /> Send this prompt and any
+            media to fal. Generation may use credits.</label
+          >
+        </form>
+        <p id="note">Loading local workspace…</p>
+      </div>
+    </main>
+    <dialog id="url-dialog">
+      <form id="url-form">
+        <h3>Add a media reference</h3>
+        <p>Use a public HTTPS link to an image or video.</p>
+        <label
+          >Media URL<input
+            id="url"
+            type="url"
+            required
+            placeholder="https://…" /></label
+        ><label
+          >Kind<select id="kind">
+            <option value="image/jpeg">Image</option>
+            <option value="video/mp4">Video</option>
+          </select></label
+        ><button id="url-close" type="button">Cancel</button>
+        <button class="primary">Attach</button>
+      </form>
+    </dialog>
+  </body>
+</html>
