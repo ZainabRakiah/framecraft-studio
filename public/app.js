@@ -79,7 +79,7 @@ function welcome() {
     title,
     E(
       "p",
-      "Describe an image, an edit or a video. Add a reference, then shape the result in the same conversation.",
+      "Describe an image or an edit. Add a reference, then refine the result in the same conversation.",
     ),
   );
   let row = E("div", null, { class: "row" });
@@ -88,10 +88,11 @@ function welcome() {
       "Product hero",
       "Make a studio-quality hero image of a handmade ceramic mug.",
     ],
-    [
-      "Motion ad",
-      "Create a short vertical motion ad for a handmade ceramic mug.",
-    ],
+    ...(mode === "demo" ? [[
+      "Motion preview", "Create a short vertical motion ad for a handmade ceramic mug.",
+    ]] : [[
+      "Editorial shot", "Create a square editorial image of a glass perfume bottle on a textured stone plinth.",
+    ]]),
     ["Image edit", "Edit the attached photo with warmer studio lighting."],
   ])
     row.append(
@@ -298,10 +299,13 @@ function render(scroll = false) {
   $("mode").textContent =
     mode === "live" ? "Live · fal Agent" : "Offline preview · no charges";
   $("live").hidden = mode !== "live";
+  $("file").accept = mode === "live" ? "image/png,image/jpeg,image/webp,image/gif" : "image/png,image/jpeg,image/webp,image/gif,video/mp4,video/quicktime,video/webm";
+  $("kind").querySelector('option[value="video/mp4"]').hidden = mode === "live";
+  $("prompt").placeholder = mode === "live" ? "Describe a new image or edit…" : "Describe an image, edit or preview…";
   $("note").textContent =
     mode === "demo"
       ? "Sample media only. No model runs, uploads, or charges."
-      : "Live mode sends your prompt and selected media to fal.";
+      : "Image-only evaluation. Each supported generation requires review.";
   h.replaceChildren(
     ...[...chats]
       .sort((a, b) => b.updatedAt - a.updatedAt)
