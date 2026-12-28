@@ -194,7 +194,7 @@ test("live path sends documented SDK shapes, requests approvals, reuses conversa
     kind: "approval",
     status: "pending",
     accepted_answers: ["approve", "reject"],
-    prompt: "Approve?",
+    prompt: "Approve generation estimated at $0.003?",
     target: { item_id: "step", revision: 1 },
   };
   const sdk = {
@@ -214,6 +214,8 @@ test("live path sends documented SDK shapes, requests approvals, reuses conversa
           calls.push(["retrieve", ...args]);
           return provider("in_progress", "waiting_for_input", {
             pending_inputs: [request],
+            output: [{type: "fal.operation", id: "step", kind: "generation",
+              name: "fal-ai/flux/schnell", status: "queued"}],
           });
         },
         answer: async (...args) => {
@@ -246,7 +248,8 @@ test("live path sends documented SDK shapes, requests approvals, reuses conversa
   const [, c] = await app.post("/api/chats", {});
   const at = "/api/chats/" + c.id;
   const id = randomUUID();
-  assert.equal((await app.post(at + "/turns", { id, prompt: "Go" }))[0], 400);
+  const brief = "  Create a still product photo.\nUse a neutral background.  ";
+  assert.equal((await app.post(at + "/turns", { id, prompt: brief }))[0], 400);
   assert.equal(calls.length, 0);
   const media = {
     kind: "file",
@@ -256,11 +259,13 @@ test("live path sends documented SDK shapes, requests approvals, reuses conversa
   };
   await app.post(at + "/turns", {
     id,
-    prompt: "Go",
+    prompt: brief,
     confirmLive: true,
     attachment: media,
   });
   assert.equal(calls[0][0], "upload");
+  assert.deepEqual(calls[1][1].input[0].content[0], {type: "input_text", text: brief});
+  assert.equal(calls[1][1].fal.generation_settings_overrides.preferredModels["text-to-image"], "fal-ai/flux/schnell");
   assert.equal(calls[1][1].input[0].content[1].type, "input_image");
   assert.equal(
     calls[1][1].fal.generation_settings_overrides.reviewBeforeGenerating,
@@ -284,6 +289,7 @@ test("live path sends documented SDK shapes, requests approvals, reuses conversa
     confirmLive: true,
   });
   assert.equal(calls.at(-1)[1].conversation, "conv-1");
+  assert.deepEqual(calls.at(-1)[1].input[0].content[0], {type:"input_text", text:"Edit"});
   assert.deepEqual(calls.at(-1)[1].input[0].content[1], {
     type: "fal.input_artifact",
     artifact_id: "result-1",
@@ -296,4 +302,69 @@ test("live mode without credentials fails closed rather than producing an offlin
     start({ live: true, falKey: "", port: 0 }),
     /Set an Agent FAL_KEY/,
   );
+});
+
+test("image-only policy blocks unauthorized endpoints, excessive cost, and missing price", async () => {
+  const { approvedGeneration } = await import("../agent.mjs");
+  const request = { target: { item_id: "step" }, prompt: "Approve generation estimated at $0.003?" };
+  const response = (name) => ({ output: [{ type: "fal.operation", id: "step", name }] });
+  assert.equal(approvedGeneration(response("fal-ai/flux/schnell"), request), true);
+  assert.equal(approvedGeneration(response("unlisted/video"), request), false);
+  assert.equal(approvedGeneration(response("fal-ai/flux/schnell"), {...request, prompt:"Approve $0.15?"}), false);
+  assert.equal(approvedGeneration(response("fal-ai/flux/schnell"), {...request, prompt:"Approve?"}), false);
+});
+test("hosting fails closed without a strong password and requires an HTTPS origin", async () => {
+  await assert.rejects(start({port:0, origin:"https://studio.example.com", reviewUser:"reviewer", reviewPassword:"weak"}), /strong review credentials/);
+  await assert.rejects(start({port:0, origin:"http://studio.example.com", reviewUser:"reviewer", reviewPassword:"a-long-and-strong-password"}), /HTTPS origin/);
+});
+test("live mode refuses video prompts before provider contact", async (t) => {
+  const app = await fixture(t, {live:true, agent:{create:()=>assert.fail("provider must not be called")}});
+  const [, c] = await app.post("/api/chats", {});
+  const [status] = await app.post("/api/chats/"+c.id+"/turns",{id:randomUUID(),prompt:"Create a video",confirmLive:true});
+  assert.equal(status,400);
+});
+
+test("review gate protects all application routes, rejects cross-origin mutation, and health exposes no data", async (t) => {
+  const origin = "https://studio.example.com";
+  const app = await fixture(t, {origin, reviewUser:"reviewer", reviewPassword:"a-strong-test-password", dataStore:{db:{chats:[]}, save(){}}});
+  const host = "studio.example.com";
+  const auth = "Basic " + Buffer.from("reviewer:a-strong-test-password").toString("base64");
+  // Use node http to send the public Host header explicitly, since some fetch implementations override it.
+  const http = await import("node:http");
+  const request = (path, headers={}, method="GET", payload) => new Promise((resolve,reject)=>{
+    const r=http.request(app.get()+path,{headers:{Host:host,...headers},method}, res=>{
+      let body="";res.on("data",c=>body+=c);res.on("end",()=>resolve({status:res.statusCode,body,headers:res.headers}));
+    });r.on("error",reject);r.end(payload);
+  });
+  assert.equal((await request("/health")).status,200);
+  assert.equal((await request("/")).status,401);
+  assert.equal((await request("/api/state")).status,401);
+  assert.equal((await request("/",{Authorization:auth})).status,200);
+  assert.equal((await request("/api/chats",{Authorization:auth,Origin:"https://evil.test","Content-Type":"application/json"},"POST","{}")).status,403);
+  assert.equal((await request("/api/chats",{Authorization:auth,Origin:origin,"Content-Type":"application/json"},"POST","{}")).status,201);
+});
+test("approval quota persists across restart and expiry blocks calls", async (t) => {
+  let calls = 0;
+  const id = "approval";
+  const pending = {id, type:"fal.input_request", status:"pending", kind:"approval",
+    accepted_answers:["approve","reject"], prompt:"Approve generation estimated at $0.003?",
+    target:{item_id:"step",revision:1}};
+  const adapter = {
+    create: async () => ({id:"response",status:"in_progress",fal:{phase:"waiting_for_input"},pending_inputs:[pending],
+      output:[{type:"fal.operation", id:"step", kind:"generation", name:"fal-ai/flux/schnell", status:"queued"}]}),
+    answer: async () => { calls++;return {id:"response",status:"completed",fal:{phase:"finished"},output:[],artifacts:[]}; }
+  };
+  const app=await fixture(t,{live:true,agent:adapter,maxApprovals:1});
+  const [,c]=await app.post("/api/chats",{});
+  const path="/api/chats/"+c.id;
+  await app.post(path+"/turns",{id:randomUUID(),prompt:"Create a still image",confirmLive:true});
+  assert.equal((await app.post(path+"/answer",{inputId:id,answer:{kind:"approval",decision:"approve"}}))[0],200);
+  assert.equal(calls,1);
+  await app.stop();
+  await app.launch();
+  assert.equal((await app.post(path+"/turns",{id:randomUUID(),prompt:"Create another image",confirmLive:true}))[0],429);
+  assert.equal(calls,1);
+  const expired=await fixture(t,{live:true,agent:{create:()=>assert.fail("must not contact provider")},keyExpires:"2026-12-23T00:00:00Z",now:()=>Date.parse("2026-12-24T00:00:00Z")});
+  const [,c2]=await expired.post("/api/chats",{});
+  assert.equal((await expired.post("/api/chats/"+c2.id+"/turns",{id:randomUUID(),prompt:"Create image",confirmLive:true}))[0],403);
 });
