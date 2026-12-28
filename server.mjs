@@ -8,10 +8,11 @@ import {
   chmodSync,
 } from "node:fs";
 import { dirname, resolve } from "node:path";
-import { randomUUID } from "node:crypto";
+import { randomUUID, timingSafeEqual } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import {
   allowedUrl,
+  approvedGeneration,
   normalizeAsset,
   normalizeAnswer,
   MAX_BODY,
@@ -57,6 +58,31 @@ function localData(path) {
       renameSync(path + ".tmp", path);
     },
   };
+}
+async function hostedData(url) {
+  const { Pool } = await import("pg");
+  const pool = new Pool({ connectionString: url, max: 1 });
+  try {
+    await pool.query("CREATE TABLE IF NOT EXISTS studio_history (id integer PRIMARY KEY, payload jsonb NOT NULL)");
+    await pool.query("INSERT INTO studio_history VALUES (1, $1) ON CONFLICT DO NOTHING", [JSON.stringify({chats:[], approvals:[]})]);
+    const { rows } = await pool.query("SELECT payload FROM studio_history WHERE id=1");
+    const db = rows[0].payload;
+    let tail = Promise.resolve();
+    return {
+      db,
+      save() {
+        const payload = JSON.stringify(db);
+        const task = tail.catch(() => {}).then(() =>
+          pool.query("UPDATE studio_history SET payload=$1 WHERE id=1", [payload]));
+        tail = task;
+        return task;
+      },
+      close: () => pool.end(),
+    };
+  } catch (e) {
+    await pool.end();
+    throw new Error("Could not initialize hosted history.");
+  }
 }
 function viewTurn(t) {
   const r = t.response;
@@ -140,14 +166,45 @@ export async function start({
   agent,
   falKey = process.env.FAL_KEY,
   now = Date.now,
+  origin = process.env.PUBLIC_ORIGIN || process.env.RENDER_EXTERNAL_URL,
+  reviewUser = process.env.REVIEW_USER,
+  reviewPassword = process.env.REVIEW_PASSWORD,
+  maxApprovals = Number(process.env.MAX_APPROVALS || 4),
+  keyExpires = process.env.KEY_EXPIRES,
+  databaseUrl = process.env.DATABASE_URL,
+  dataStore,
 } = {}) {
+  const publicOrigin = origin ? new URL(origin) : null;
+  if (publicOrigin && (publicOrigin.protocol !== "https:" ||
+      publicOrigin.origin !== origin || !reviewUser ||
+      !reviewPassword || reviewPassword.length < 16)) {
+    throw new Error("Hosted mode requires HTTPS origin and strong review credentials.");
+  }
+  if (publicOrigin && ((!databaseUrl && !dataStore) || (live && !keyExpires)))
+    throw new Error("Hosted review requires persistent storage and an expiry for live access.");
+  if (!Number.isInteger(maxApprovals) || maxApprovals < 1 || maxApprovals > 20)
+    throw new Error("MAX_APPROVALS must be between 1 and 20.");
+  const auth = publicOrigin ? Buffer.from("Basic " +
+    Buffer.from(reviewUser + ":" + reviewPassword).toString("base64")) : null;
+  const accessAllowed = (header) => {
+    const value = Buffer.from(header || "");
+    return !auth || (value.length === auth.length && timingSafeEqual(value, auth));
+  };
   if (live && !agent && !falKey)
     throw new Error(
       "Set an Agent FAL_KEY on the server, or leave STUDIO_MODE set to demo.",
     );
   const mode = live ? "live" : "demo",
     adapter = live ? (agent ?? (await liveAdapter(falKey))) : null;
-  const { db, save } = localData(dataPath);
+  const { db, save, close } = dataStore ?? (publicOrigin
+    ? await hostedData(databaseUrl)
+    : localData(dataPath));
+  db.approvals ??= [];
+  const ensureLive = () => {
+    if (keyExpires && (!Number.isFinite(Date.parse(keyExpires)) ||
+        now() >= Date.parse(keyExpires)))
+      throw fail("The evaluation key expired; no provider action was sent.", 403);
+  };
   const ongoing = new Set();
   async function locked(chat, fn) {
     if (ongoing.has(chat.id))
@@ -162,12 +219,20 @@ export async function start({
   function latest(c) {
     return c.turns.at(-1);
   }
-  function snapshot(c, t, r) {
-    t.response = r;
+  async function snapshot(c, t, r) {
+    // The SDK derives these views via getters. Persist them explicitly so
+    // reloaded history is complete, even after a process restart.
+    t.response = {
+      ...r,
+      output_text: r.output_text ?? "",
+      pending_inputs: r.pending_inputs ?? [],
+      artifacts: r.artifacts ?? [],
+      final_artifacts: r.final_artifacts ?? [],
+    };
     c.falId = r.fal?.conversation_id || c.falId;
     t.notice = null;
     c.updatedAt = now();
-    save();
+    await save();
   }
   const server = createServer(async (req, res) => {
     const send = (status, data) => {
@@ -184,16 +249,26 @@ export async function start({
       "default-src 'self'; img-src 'self' https: blob:; media-src 'self' https: blob:; script-src 'self'; style-src 'self'; object-src 'none'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'",
     );
     try {
+      if (req.method === "GET" && req.url === "/health") return send(200, {ok:true});
       const host = req.headers.host;
-      if (!/^127\.0\.0\.1(?::\d+)?$|^localhost(?::\d+)?$/.test(host ?? ""))
+      if (publicOrigin) {
+        if (host !== publicOrigin.host)
+          throw fail("Unexpected host.", 403);
+        if (!accessAllowed(req.headers.authorization)) {
+          res.setHeader("WWW-Authenticate", 'Basic realm="Framecraft review", charset="UTF-8"');
+          return send(401, { error: "Reviewer login required." });
+        }
+        res.setHeader("Strict-Transport-Security", "max-age=31536000");
+      } else if (!/^127\.0\.0\.1(?::\d+)?$|^localhost(?::\d+)?$/.test(host ?? "")) {
         throw fail("This private studio only accepts a local host.", 403);
-      if (req.method === "POST" && req.headers.origin !== `http://${host}`)
+      }
+      if (req.method === "POST" && req.headers.origin !== (origin || `http://${host}`))
         throw fail("Request origin not allowed.", 403);
       const path = new URL(req.url, "http://localhost").pathname;
       if (req.method === "GET" && Object.hasOwn(TYPES, path)) {
         res.writeHead(200, {
           "Content-Type": TYPES[path],
-          "Cache-Control": "no-cache",
+          "Cache-Control": publicOrigin ? "private, no-store" : "no-cache",
         });
         return res.end(
           readFileSync(
@@ -204,6 +279,7 @@ export async function start({
       if (path === "/api/state" && req.method === "GET")
         return send(200, {
           mode,
+          remainingApprovals: live ? Math.max(0, maxApprovals - db.approvals.length) : null,
           chats: db.chats.filter((c) => c.mode === mode).map(chatView),
         });
       if (path === "/api/chats" && req.method === "POST") {
@@ -219,7 +295,7 @@ export async function start({
           turns: [],
         };
         db.chats.unshift(c);
-        save();
+        await save();
         return send(201, chatView(c));
       }
       const match = path.match(
@@ -241,11 +317,17 @@ export async function start({
           if (t?.response && !finished(t.response))
             throw fail("Finish or cancel the current turn first.", 409);
           const prompt =
-            typeof data.prompt === "string" ? data.prompt.trim() : "";
-          if (!prompt || prompt.length > 3000)
+            typeof data.prompt === "string" ? data.prompt : "";
+          if (!prompt.trim() || prompt.length > 3000)
             throw fail("Describe your idea in 1–3,000 characters.");
           if (live && data.confirmLive !== true)
             throw fail("Confirm the live request before sending it to fal.");
+          if (live) {
+            ensureLive();
+            if (db.approvals.length >= maxApprovals) throw fail("Evaluation image limit reached.", 429);
+            if (/\b(video|motion|animate|animation|audio|music|soundtrack|reel|mp4)\b/i.test(prompt))
+              throw fail("This evaluation supports still images only.");
+          }
           let asset;
           try {
             asset = data.attachment ? normalizeAsset(data.attachment) : null;
@@ -259,6 +341,8 @@ export async function start({
             )
           )
             throw fail("Choose a generated asset from this conversation.");
+          if (live && asset?.mime?.startsWith("video/"))
+            throw fail("Only image references are supported in live mode.");
           const attachment = asset
             ? {
                 kind: asset.kind,
@@ -276,13 +360,13 @@ export async function start({
           c.turns.push(t);
           if (c.turns.length === 1 && c.title === "New storyboard")
             c.title = prompt.slice(0, 55);
-          save();
+          await save();
           if (!live) return snapshot(c, t, demoResponse(t));
           try {
-            snapshot(c, t, await adapter.create(c, t, asset));
+            await snapshot(c, t, await adapter.create(c, t, asset));
           } catch (e) {
             t.notice = publicError(e);
-            save();
+            await save();
           }
           return;
         }
@@ -291,14 +375,14 @@ export async function start({
           if (finished(t.response)) return;
           if (!live) {
             if (t.demoReady && now() >= t.demoReady)
-              snapshot(c, t, demoResponse(t, "complete"));
+              await snapshot(c, t, demoResponse(t, "complete"));
             return;
           }
           try {
-            snapshot(c, t, await adapter.retrieve(t.response.id));
+            await snapshot(c, t, await adapter.retrieve(t.response.id));
           } catch (e) {
             t.notice = publicError(e);
-            save();
+            await save();
           }
           return;
         }
@@ -307,10 +391,10 @@ export async function start({
         if (action === "cancel") {
           if (!live) return snapshot(c, t, demoResponse(t, "cancelled"));
           try {
-            snapshot(c, t, await adapter.cancel(t.response.id));
+            await snapshot(c, t, await adapter.cancel(t.response.id));
           } catch (e) {
             t.notice = publicError(e);
-            save();
+            await save();
           }
           return;
         }
@@ -338,6 +422,18 @@ export async function start({
             return snapshot(c, t, demoResponse(t, "generating"));
           }
           // Stable key for each pending request/answer pair. Never submit automatically.
+          ensureLive();
+          if (answer.kind === "approval" && answer.decision === "approve") {
+            if (!approvedGeneration(t.response, p))
+              throw fail("Generation blocked: model or estimated cost is not on the evaluation allowlist.", 403);
+            const token = t.id + ":" + p.id;
+            if (!db.approvals.includes(token)) {
+              if (db.approvals.length >= maxApprovals)
+                throw fail("Evaluation image limit reached.", 429);
+              db.approvals.push(token);
+              await save();
+            }
+          }
           const serialized = JSON.stringify(answer);
           t.savedAnswers ??= {};
           if (t.savedAnswers[p.id] && t.savedAnswers[p.id].body !== serialized)
@@ -349,16 +445,16 @@ export async function start({
             key: randomUUID(),
             body: serialized,
           });
-          save();
+          await save();
           try {
-            snapshot(
+            await snapshot(
               c,
               t,
               await adapter.answer(t.response.id, p.id, answer, record.key),
             );
           } catch (e) {
             t.notice = publicError(e);
-            save();
+            await save();
           }
           return;
         }
@@ -376,8 +472,9 @@ export async function start({
   });
   await new Promise((ok, reject) => {
     server.once("error", reject);
-    server.listen(port, "127.0.0.1", ok);
+    server.listen(port, publicOrigin ? "0.0.0.0" : "127.0.0.1", ok);
   });
+  if (close) server.once("close", () => { void close(); });
   return server;
 }
 if (

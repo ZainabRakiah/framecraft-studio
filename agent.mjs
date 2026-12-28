@@ -123,6 +123,20 @@ export function filePart(url, mime) {
     ? { type: "input_image", image_url: url }
     : { type: "input_file", file_url: url, mime_type: mime };
 }
+export const APPROVED_MODELS = new Set([
+  "fal-ai/flux/schnell", "fal-ai/flux/dev",
+  "google/nano-banana-2.1", "openai/gpt-image-2",
+  "google/nano-banana-2.1/edit", "openai/gpt-image-2/edit",
+]);
+
+export function approvedGeneration(response, request) {
+  const op = response.output?.find((item) =>
+    item.type === "fal.operation" && item.id === request.target?.item_id);
+  if (!op || !APPROVED_MODELS.has(op.name)) return false;
+  const match = request.prompt?.match(/\$([0-9]+(?:\.[0-9]+)?)/);
+  return Boolean(match && Number(match[1]) <= 0.10);
+}
+
 export async function liveAdapter(key, client) {
   const fal =
     client ??
@@ -131,7 +145,12 @@ export async function liveAdapter(key, client) {
   const mutations = { timeoutMs: 30_000 };
   return {
     async create(chat, turn, asset) {
+      // The user role contains the creative brief, not app policy or assistant instructions.
+      // Model selection, approval limits, and media scope are enforced through the SDK
+      // options, provider permissions, and the server-side approval gate.
       const content = [{ type: "input_text", text: turn.prompt }];
+      if (asset && asset.mime?.startsWith("video/"))
+        throw new Error("Image-only mode does not accept video attachments.");
       if (asset?.kind === "url") content.push(filePart(asset.url, asset.mime));
       if (asset?.kind === "file") {
         const url = await fal.storage.upload(
@@ -150,7 +169,10 @@ export async function liveAdapter(key, client) {
           input: [{ role: "user", content }],
           fal: {
             on_ambiguity: "ask",
-            generation_settings_overrides: { reviewBeforeGenerating: true },
+            generation_settings_overrides: {
+              reviewBeforeGenerating: true,
+              preferredModels: { "text-to-image": "fal-ai/flux/schnell" },
+            },
           },
         },
         { ...mutations, idempotencyKey: turn.id },
